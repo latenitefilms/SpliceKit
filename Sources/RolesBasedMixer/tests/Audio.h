@@ -1405,6 +1405,104 @@ static void audioTests(void) {
         NSDictionary *plan = rbPlaybackPlan(rbm_root());
         return playDialogue(plan).gain == 0.5 && stackVolume(plan[@"master"]) == 0.8;
     });
+    // Everything already on the main queue has run when this returns.
+    BOOL (^drainMain)(void) = ^BOOL {
+        __block BOOL reached = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ reached = YES; });
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:10];
+        while (!reached && limit.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, true);
+        return reached;
+    };
+    test("undo and redo of a level rebuild the playing stream after Final Cut's undo, not inside it", ^BOOL{
+        CMTime start = CMTimeMake(3000, 600), rebuilt = CMTimeMake(3030, 600); // one rebuild seeks 0.05 s
+        project(YES); host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] || !drainMain()) return FAILED;
+        host.isPlaying = YES;
+        for (NSNumber *redo in @[@NO, @YES]) {
+            host.playheadTime = start;
+            if (redo.boolValue) [host.undoManager redo]; else [host.undoManager undo];
+            if (CMTimeCompare(host.playheadTime, start) || !drainMain()) return FAILED;
+            if (CMTimeCompare(host.playheadTime, rebuilt)) return FAILED;
+            if (fabs(dialogue().gain - (redo.boolValue ? rbm_lin(-12) : .5)) > 1e-6) return FAILED;
+        }
+        // Stopped: undo leaves the playhead alone.
+        host.isPlaying = NO; host.playheadTime = start; [host.undoManager undo];
+        return drainMain() && CMTimeCompare(host.playheadTime, start) == 0;
+    });
+    test("several rebuilds requested during one undo move the playhead once, and the next undo rebuilds again", ^BOOL{
+        CMTime start = CMTimeMake(3000, 600), rebuilt = CMTimeMake(3030, 600);
+        project(YES); if (!drainMain()) return FAILED;
+        host.isPlaying = YES; NSUndoManager *manager = host.undoManager; manager.groupsByEvent = NO;
+        for (int i = 0; i < 2; i++) {
+            [manager beginUndoGrouping];
+            [manager registerUndoWithTarget:manager handler:^(id t) { rbm_rebuild(); rbm_rebuild(); rbm_rebuild(); }];
+            [manager endUndoGrouping];
+            host.playheadTime = start; [manager undo];
+            if (CMTimeCompare(host.playheadTime, start) || !drainMain()) return FAILED;
+            if (CMTimeCompare(host.playheadTime, rebuilt)) return FAILED;
+        }
+        return YES;
+    });
+    test("a mute during playback rebuilds the stream once, for shown mixes only", ^BOOL{
+        // Edits reach the check through the undo manager's notifications, as in Final Cut.
+        const CMTime start = CMTimeMake(3000, 600);
+        int (^rebuilds)(void) = ^int { // each one seeks 0.05 s
+            if (!drainMain()) return -1;
+            CMTime moved = CMTimeSubtract(host.playheadTime, start); host.playheadTime = start;
+            return moved.timescale == 600 && moved.value % 30 == 0 ? (int)(moved.value / 30) : -1;
+        };
+        void (^group)(void (^)(void)) = ^(void (^edit)(void)) { // one undo group; undo and redo repeat the edit
+            NSUndoManager *manager = host.undoManager; manager.groupsByEvent = NO;
+            __block __weak void (^weakRepeat)(id);
+            void (^repeat)(id) = ^(id t) { [manager registerUndoWithTarget:manager handler:weakRepeat]; edit(); };
+            weakRepeat = repeat;
+            [manager beginUndoGrouping]; repeat(manager); [manager endUndoGrouping];
+        };
+        project(YES); if (!drainMain()) return FAILED;
+        host.playheadTime = start;
+        BOOL enforce = gEnfPending; gEnfPending = YES; // the timed lane repair is not under test
+        NSArray *observers = rbg_installObservers();
+        @try {
+            rbg_muteLook(NO); // the poll's baseline
+            // Final Cut's own Disable command (V) does not pass through the mixer.
+            void (^toggle)(void) = ^{ [host actionToggleEnabled:@[rbm_clipFor(rbm_root(), @"dialogue")] error:nil]; };
+            host.isPlaying = YES;
+            group(toggle); if (rebuilds() != 1) return FAILED;
+            group(^{}); if (rebuilds() != 0) return FAILED;
+            [host.undoManager undo]; if (rebuilds() != 0) return FAILED;
+            [host.undoManager undo]; if (rebuilds() != 1) return FAILED;
+            [host.undoManager redo]; if (rebuilds() != 1) return FAILED;
+            group(^{ rbx_setMuted(@"dialogue", NO); }); group(^{}); if (rebuilds() != 1) return FAILED;
+            // Stopped: the next play builds a new stream.
+            host.isPlaying = NO; group(toggle); if (rebuilds() != 0) return FAILED;
+            // Another project, or Hide, is not a mute change.
+            project(YES); host.playheadTime = start; host.isPlaying = YES;
+            group(^{}); if (rebuilds() != 0) return FAILED;
+            if (!rbx_setMuted(@"dialogue", YES)) return FAILED;
+            rbg_muteLook(NO); host.isPlaying = NO; doHideUser(); if (!drainMain()) return FAILED;
+            host.playheadTime = start; host.isPlaying = YES;
+            group(^{}); if (rebuilds() != 0) return FAILED;
+        } @finally {
+            for (id observer in observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
+            drainMain(); gEnfPending = enforce;
+        }
+        return YES;
+    });
+    test("a mute whose mixes cannot be read rebuilds the stream at the next readable look", ^BOOL{
+        const CMTime start = CMTimeMake(3000, 600), once = CMTimeMake(3030, 600);
+        project(YES); host.playheadTime = start; host.isPlaying = YES;
+        rbg_muteLook(NO);
+        FixtureRoot *root = host.primaryObject; NSMutableArray *anchors = root.anchoredItems;
+        if (![host actionToggleEnabled:@[rbm_clipFor(root, @"dialogue")] error:nil]) return FAILED;
+        root.anchoredItems = (id)@"unreadable";
+        rbg_muteLook(YES); rbg_muteLook(NO);
+        if (CMTimeCompare(host.playheadTime, start)) return FAILED;
+        root.anchoredItems = anchors;
+        rbg_muteLook(NO); // the poll makes up the missed edit
+        if (CMTimeCompare(host.playheadTime, once)) return FAILED;
+        rbg_muteLook(NO); rbg_muteLook(YES);
+        return CMTimeCompare(host.playheadTime, once) == 0;
+    });
     test("deferred saving marks the edited stack after switching projects", ^BOOL{
         project(YES); host.isPlaying = YES;
         FixtureStack *edited = dialogue();

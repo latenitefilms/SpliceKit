@@ -946,6 +946,92 @@ static void nativeTests(void) {
         [rbn_child(doc.rootElement, @"resources") addChild:rbn_el(@"media", @{@"id":@"m1"})];
         return fixtureExportStatus(doc, NO);
     });
+    test("Native Mix ignores keyword letter case but reports changed keywords, ranges, text, markers and effects", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *clip = [[doc nodesForXPath:@"//media[@id='m2']//asset-clip" error:nil] firstObject];
+        NSXMLElement *original = [[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject];
+        NSArray *cases = @[
+            @[@"<keyword start='0s' duration='5s' value='Boat, Harbor'/>", @"<keyword start='0s' duration='5s' value='boat, harbor'/>", @YES],
+            @[@"<keyword start='0s' duration='5s' value='Boat, Harbor'/>", @"<keyword start='0s' duration='5s' value='boat, bridge'/>", @NO],
+            @[@"<keyword start='0s' duration='5s' value='Boat'/>", @"<keyword start='1s' duration='5s' value='Boat'/>", @NO],
+            @[@"<marker start='1s' duration='1/24s' value='Go'/>", @"<marker start='1s' duration='1/24s' value='go'/>", @NO],
+            @[@"<note>Boat</note>", @"<note>boat</note>", @NO],
+            @[@"<filter-video ref='p' name='Look' enabled='0'/>", @"<filter-video ref='p' name='Look'/>", @NO],
+        ];
+        for (NSArray *c in cases) {
+            NSXMLElement *was = [[NSXMLElement alloc] initWithXMLString:c[0] error:nil], *now = [[NSXMLElement alloc] initWithXMLString:c[1] error:nil];
+            [original addChild:was]; [clip addChild:now];
+            if (!fixtureExportStatus(doc, [c[2] boolValue])) return FAILED;
+            [was detach]; [now detach];
+        }
+        return fixtureExportStatus(doc, YES);
+    });
+    test("Native Mix verifies titles whose text refers to a style inside the title", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *clip = [[doc nodesForXPath:@"//media[@id='m2']//asset-clip" error:nil] firstObject];
+        NSXMLElement *original = [[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject];
+        NSString *title = @"<title name='Name' lane='1' offset='1s' duration='2s'><text><text-style ref='ts1'>Hello</text-style></text>"
+                           "<text-style-def id='ts1'><text-style font='Helvetica' fontSize='%d'/></text-style-def></title>";
+        [original addChild:[[NSXMLElement alloc] initWithXMLString:[NSString stringWithFormat:title, 100] error:nil]];
+        NSXMLElement *same = [[NSXMLElement alloc] initWithXMLString:[NSString stringWithFormat:title, 100] error:nil];
+        NSXMLElement *bigger = [[NSXMLElement alloc] initWithXMLString:[NSString stringWithFormat:title, 120] error:nil];
+        [clip addChild:same]; if (!fixtureExportStatus(doc, YES)) return FAILED;
+        [same detach]; [clip addChild:bigger]; if (!fixtureExportStatus(doc, NO)) return FAILED;
+        [bigger detach]; [clip addChild:same];
+        rbn_set(same, @"ref", @"gone"); // a missing title effect is still an unavailable resource
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
+        [same detach]; [[original elementsForName:@"title"].firstObject detach];
+        // Two styles: renumbering them is fine, swapping which text uses which is not.
+        NSString *two = @"<title name='Name' lane='1' offset='1s' duration='2s'><text><text-style ref='%@'>Big</text-style><text-style ref='%@'>Small</text-style></text>"
+                         "<text-style-def id='%@'><text-style fontSize='90'/></text-style-def><text-style-def id='%@'><text-style fontSize='30'/></text-style-def></title>";
+        NSXMLElement *(^styled)(NSArray *) = ^(NSArray *v) { return [[NSXMLElement alloc] initWithXMLString:[NSString stringWithFormat:two, v[0], v[1], v[2], v[3]] error:nil]; };
+        [original addChild:styled(@[@"ts1", @"ts2", @"ts1", @"ts2"])];
+        NSArray *cases = @[@[@"ts7", @"ts8", @"ts7", @"ts8"], @[@"ts2", @"ts1", @"ts2", @"ts1"],
+                           @[@"ts8", @"ts7", @"ts7", @"ts8"], @[@"ts7", @"ts7", @"ts7", @"ts8"], @[@"ts7", @"ts9", @"ts7", @"ts8"]];
+        for (NSUInteger i = 0; i < cases.count; i++) {
+            NSXMLElement *now = styled(cases[i]); [clip addChild:now];
+            if (!fixtureExportStatus(doc, i < 2)) return FAILED;
+            [now detach];
+        }
+        return YES;
+    });
+    test("Effect settings match in any parameter order, but not with another value, nesting or curve", ^BOOL{
+        NSData *(^xml)(NSString *) = ^(NSString *body) {
+            return [[NSString stringWithFormat:@"<?xml version=\"1.0\"?>\n<!DOCTYPE ozxmlscene>\n<ozml><parameter name=\"EQ\" id=\"9\">%@</parameter></ozml>", body] dataUsingEncoding:NSUTF8StringEncoding]; };
+        NSString *a = @"<parameter name=\"Gain\" id=\"1\"><curve value=\"3\"/></parameter>", *b = @"<parameter name=\"Mode\" id=\"2\"><curve value=\"0\"/></parameter>";
+        NSString *points = @"<parameter name=\"Gain\" id=\"1\"><keypoint value=\"1\"/><keypoint value=\"2\"/></parameter>";
+        NSString *swapped = @"<parameter name=\"Gain\" id=\"1\"><keypoint value=\"2\"/><keypoint value=\"1\"/></parameter>";
+        NSData *first = xml([a stringByAppendingString:b]);
+        id want = rbm_parameterState(first);
+        if (![want isEqual:rbm_parameterState(xml([b stringByAppendingString:a]))] || ![want isEqual:rbm_parameterState(first)]) return FAILED;
+        if ([want isEqual:rbm_parameterState(xml([[a stringByReplacingOccurrencesOfString:@"\"3\"" withString:@"\"4\""] stringByAppendingString:b]))]) return FAILED;
+        if ([want isEqual:rbm_parameterState(xml(a))]) return FAILED;
+        if ([want isEqual:rbm_parameterState(xml([[a stringByReplacingOccurrencesOfString:@"</parameter>" withString:b] stringByAppendingString:@"</parameter>"]))]) return FAILED;
+        if ([rbm_parameterState(xml(points)) isEqual:rbm_parameterState(xml(swapped))]) return FAILED;
+        if ([rbm_parameterState(xml([NSString stringWithFormat:@"%@<flags>1</flags>%@", a, b])) isEqual:rbm_parameterState(xml([NSString stringWithFormat:@"<flags>1</flags>%@%@", a, b]))]) return FAILED;
+        NSData *broken = [@"<?xml broken" dataUsingEncoding:NSUTF8StringEncoding], *binary = [NSData dataWithBytes:"bplist00" length:8];
+        return rbm_parameterState(broken) == broken && rbm_parameterState(binary) == binary && !rbm_parameterState(nil);
+    });
+    test("Native Mix reads an unsettled copy again before it reports a difference", ^BOOL{
+        double saved[4]; memcpy(saved, gRBNCheckWaits, sizeof saved); memset(gRBNCheckWaits, 0, sizeof gRBNCheckWaits);
+        // {read that first matches (0 = never), may retry, expected reads, expected result}
+        int cases[][4] = { {1, 1, 1, 1}, {2, 1, 2, 1}, {4, 1, 4, 1}, {0, 1, 4, 0}, {0, 0, 1, 0}, {2, 0, 1, 0} };
+        BOOL good = YES;
+        for (int i = 0; good && i < 6; ++i) {
+            int *c = cases[i], match = c[0], again = c[1];
+            __block int reads = 0, finished = 0; __block BOOL result = NO; __block NSString *text = nil;
+            rbn2_checkSettled(0, ^NSString *(BOOL *verified, BOOL *retry) {
+                ++reads; *verified = reads == match; *retry = again;
+                return [NSString stringWithFormat:@"read %d", reads];
+            }, ^(NSString *check, BOOL verified) { ++finished; result = verified; text = check; });
+            NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:5];
+            while (!finished && limit.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, true);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false); // a late extra read would show here
+            good = finished == 1 && reads == c[2] && result == c[3] && [text isEqual:[NSString stringWithFormat:@"read %d", reads]];
+        }
+        memcpy(gRBNCheckWaits, saved, sizeof saved);
+        return good;
+    });
     test("an unavailable export is unverified and still bypasses the mixer on the native copy", ^BOOL{
         project(YES);
         NSString *key = storeFile();

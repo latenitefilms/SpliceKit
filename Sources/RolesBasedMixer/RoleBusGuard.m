@@ -43,7 +43,7 @@ static NSString *rbg_moveProbe(id s, SEL c, NSString *name, int lane);
 static NSString *rbg_lkProbe(id s, SEL c, int mode);
 static NSString *rbg_selectName(id s, SEL c, NSString *name);
 static NSString *rbg_setLaneProbe(id s, SEL c, NSString *name, int lane);
-static void rbg_installObservers(void);
+static NSArray *rbg_installObservers(void);
 static void rbg_installDeleteGuard(void);
 static NSString *rbg_testFader(id s, SEL c, double dB, double cur, NSString *role);
 static NSString *rbg_testArm(id s, SEL c, BOOL on, NSString *role);
@@ -315,9 +315,61 @@ static void rbg_sanitizeMixes(id root) {
     static long lastGen = -1; static __weak id lastRoot; if (lastGen == gRBGen && lastRoot == root) return; lastGen = gRBGen; lastRoot = root;
     @try { for (NSDictionary *c in findBusClips(root)) { id st = msg0(c[@"clip"], "localAudioEffects"); if (st) rb_sanitizeStack(st, [NSString stringWithFormat:@"mix clip %@", busKeyOfClip(c[@"clip"])]); } } @catch (id e) {}
 }
-static void rbg_pollMixes(void) { id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
-static void rbg_installObservers(void) {
-    [[NSNotificationCenter defaultCenter] addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) rbg_scheduleEnforce(); }];   // not on undo/redo: user undo must be able to walk back
+// Mute is Disable on the mix clip. Final Cut does not rebuild a playing stream
+// for that, so without this the change is only heard after stopping and playing
+// again. Compare the disabled mixes after every project edit (M, Disable, undo,
+// redo, hardware) and rebuild when they changed. A different number of mixes is
+// Show or Hide, which keeps what is heard. Mixes that cannot be read are not an
+// empty list: keep the last known state and let the next look make up the edit.
+static BOOL gRBNBusy; // RoleBusNative.m
+static NSString *gMuteProject;
+static NSUInteger gMuteCount;
+static NSSet *gMuteClips;
+static BOOL gMutePending, gMuteRetry;
+static void rbg_muteLook(BOOL edit) {
+    id root = gEnabled ? rbm_root() : nil;
+    NSString *project = root ? seqKeyOf(root) : nil;
+    if (!project) { gMuteProject = nil; gMuteClips = nil; gMuteRetry = NO; return; }
+    NSArray *records = scanBusClips(root);
+    if (!records) { gMuteRetry |= edit; return; }
+    edit |= gMuteRetry; gMuteRetry = NO;
+    NSUInteger count = 0;
+    NSMutableSet *off = [NSMutableSet set];
+    for (NSDictionary *mix in records) {
+        if (mix[@"conflict"]) continue;
+        count++;
+        NSString *uid = busKeyOfClip(mix[@"clip"]);
+        if (uid && !clipOn(mix[@"clip"])) [off addObject:uid];
+    }
+    BOOL changed = [project isEqual:gMuteProject] && count == gMuteCount && ![off isEqual:gMuteClips];
+    gMuteProject = project; gMuteCount = count; gMuteClips = off;
+    if (!edit || !changed) return;
+    gRBGen++;
+    rbRefreshLiveMix();
+    if (rbm_rebuild()) rb_log(@"mute: changed during playback, stream rebuilt");
+}
+static void rbg_muteSoon(void) {
+    if (gMutePending || !gEnabled) return;
+    gMutePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gMutePending = NO;
+        if (gOwnEdit || gEnforcing || gRBNBusy) return;
+        @try { rbg_muteLook(YES); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+    });
+}
+static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing && !gMutePending) rbg_muteLook(NO); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
+static NSArray *rbg_installObservers(void) {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    NSMutableArray *observers = [NSMutableArray array];
+    // Enforcement does not follow undo or redo: the user must be able to walk back.
+    [observers addObject:[center addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (rbIsProjectUndo(n)) { rbg_scheduleEnforce(); rbg_muteSoon(); }
+    }]];
+    for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification])
+        [observers addObject:[center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (rbIsProjectUndo(n)) rbg_muteSoon();
+        }]];
+    return observers;
 }
 
 // ---- mix clips cannot be deleted by the user; only Hide removes them ----

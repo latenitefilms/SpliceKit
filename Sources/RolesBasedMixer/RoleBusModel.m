@@ -232,9 +232,38 @@ static NSDictionary *rbm_curveState(id ch) {
     if (!isfinite(initial) || !isfinite(zero)) return nil;
     return @{@"initial": @(initial), @"zero": @(zero), @"points": points, @"state": state};
 }
+// Final Cut saves an audio unit's settings as XML text and can write the same
+// parameters in another order for a copied effect. Compare them by content.
+// Only sibling <parameter> elements are reordered; everything else keeps its place.
+static void rbm_sortParameters(NSXMLElement *e) {
+    NSMutableArray<NSXMLNode *> *children = [e.children mutableCopy], *parameters = [NSMutableArray array];
+    NSMutableIndexSet *slots = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < children.count; i++) {
+        NSXMLNode *n = children[i];
+        if ([n isKindOfClass:NSXMLElement.class]) rbm_sortParameters((NSXMLElement *)n);
+        if ([n.name isEqualToString:@"parameter"]) { [parameters addObject:n]; [slots addIndex:i]; }
+    }
+    if (parameters.count < 2) return;
+    [parameters sortUsingComparator:^(NSXMLNode *a, NSXMLNode *b) { return [a.XMLString compare:b.XMLString options:NSLiteralSearch]; }];
+    [children replaceObjectsAtIndexes:slots withObjects:parameters];
+    [e setChildren:children];
+}
+static id rbm_parameterState(id raw) {
+    if (![raw isKindOfClass:NSData.class] || [raw length] < 5 || memcmp([raw bytes], "<?xml", 5)) return raw;
+    static NSCache *cache; static dispatch_once_t once; dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 256; });
+    id known = [cache objectForKey:raw];
+    if (known) return known;
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:raw options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    if (!doc.rootElement) return raw;       // unreadable: compare the bytes
+    rbm_sortParameters(doc.rootElement);
+    NSString *text = doc.rootElement.XMLString;
+    if (!text.length) return raw;
+    [cache setObject:text forKey:[raw copy]];
+    return text;
+}
 static NSArray *rbm_effectState(id effect) {
     NSString *identifier = str(msg0(effect, "effectID"));
-    id parameters = [msg0(msg0(effect, "channelFolder"), "channelState") copy];
+    id parameters = rbm_parameterState([msg0(msg0(effect, "channelFolder"), "channelState") copy]);
     const char *enabled = [effect respondsToSelector:SEL_("enabled")] ? "enabled" : "isEnabled";
     if (!identifier.length || !parameters || ![effect respondsToSelector:SEL_(enabled)]) return nil;
     return @[[identifier copy], @(bool0(effect, enabled)), parameters];
@@ -358,10 +387,23 @@ static BOOL rbm_restore(id root, NSString *uuid, id snapObj) {
 // Playback does not read a plugin-owned stack live. Seeking to the current time (+0.05 s) rebuilds the root stream in
 // ~0.06 s while playing (proven 2026-11-16). Stopped: the next play builds a fresh stream, nothing to do.
 static BOOL gRBSkipRebuild;          // v604: set while committing a parameter-only effect change (the running AU already has it)
+static BOOL gRBRebuildLater;         // one rebuild waits for the current undo or redo to finish
 static BOOL rbm_rebuild(void) {
     if (gRBSkipRebuild) return NO;
     id tl = activeTimeline(); if (!tl) return NO;
     if (!bool0(tl, "isPlaying")) return NO;
+    // Moving the playhead while Final Cut is still inside an undo or redo stops playback, so the rebuild waits until that is over.
+    // Further requests during the same undo join the waiting one.
+    NSUndoManager *um = seqUndoManager();
+    if (um.isUndoing || um.isRedoing) {
+        if (gRBRebuildLater) return YES;
+        gRBRebuildLater = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gRBRebuildLater = NO;
+            @try { rbm_rebuild(); } @catch (id e) { rb_log(@"rebuild after undo exception %@", e); }
+        });
+        return YES;
+    }
     CMTime now = ((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime"));
     CMTime to = CMTimeAdd(now, CMTimeMake(now.timescale > 0 ? now.timescale / 20 : 1200, now.timescale > 0 ? now.timescale : 24000));
     ((void(*)(id,SEL,CMTime))objc_msgSend)(tl, SEL_("setPlayheadTime:"), to);

@@ -254,16 +254,36 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
     return _clipView.bounds.origin.x;
 }
 
+// The bar's panel covers the whole timeline scroll view, but the clip view
+// (where time 0 is measured from) can start further right — e.g. when the
+// Timeline Index is open. This is the clip view's left edge in bar coordinates.
+- (CGFloat)clipOriginInBarX {
+    if (!_clipView || !_clipView.window || !self.window) return 0;
+    NSRect clipInWindow = [_clipView convertRect:_clipView.bounds toView:nil];
+    NSRect clipOnScreen = [_clipView.window convertRectToScreen:clipInWindow];
+    NSPoint inPanel = [self.window convertPointFromScreen:clipOnScreen.origin];
+    return [self convertPoint:inPanel fromView:nil].x;
+}
+
 - (CGFloat)xForTime:(double)seconds {
     double tpp = [self timePerPixelSeconds];
     if (tpp <= 0) tpp = 0.05;
-    return [self leftPaddingPx] + (CGFloat)(seconds / tpp) - [self scrollOffsetX];
+    return [self clipOriginInBarX] + [self leftPaddingPx] + (CGFloat)(seconds / tpp) - [self scrollOffsetX];
 }
 
 - (double)timeForX:(CGFloat)x {
     double tpp = [self timePerPixelSeconds];
     if (tpp <= 0) tpp = 0.05;
-    return ((double)(x + [self scrollOffsetX] - [self leftPaddingPx])) * tpp;
+    return ((double)(x - [self clipOriginInBarX] + [self scrollOffsetX] - [self leftPaddingPx])) * tpp;
+}
+
+// Default length for a new section: about 150px at the current zoom,
+// rounded to whole seconds and never shorter than 10s, so it's always
+// wide enough to grab.
+- (double)defaultNewSectionDuration {
+    double tpp = [self timePerPixelSeconds];
+    if (tpp <= 0) tpp = 0.05;
+    return MAX(10.0, round(150.0 * tpp));
 }
 
 - (NSPoint)localPointForEvent:(NSEvent *)event {
@@ -989,9 +1009,10 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
 
 - (void)addSectionAtClick:(NSMenuItem *)sender {
     // New sections always snap to the end of the last existing section
-    // (or start at 0 if no sections exist). Default duration is 10 seconds.
+    // (or start at 0 if no sections exist). Length scales with the zoom level.
+    double newDuration = [self defaultNewSectionDuration];
     double snapStart = 0;
-    double snapEnd = 10.0;
+    double snapEnd = newDuration;
 
     if (_sections.count > 0) {
         // Sort and find the end of the last section
@@ -999,7 +1020,7 @@ typedef NS_ENUM(NSInteger, SBDragMode) {
             return a.startTime < b.startTime ? NSOrderedAscending : NSOrderedDescending;
         }];
         snapStart = _sections.lastObject.endTime;
-        snapEnd = snapStart + 10.0;
+        snapEnd = snapStart + newDuration;
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{

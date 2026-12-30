@@ -80,6 +80,7 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         CHECK(!dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
         return @{@"result": @YES};
     }
+    if ([method isEqual:@"test.throw"]) [NSException raise:@"fixture" format:@"handler failed"];
     lastRequest = request;
     return @{@"result": @{@"atPlayhead": @YES}};
 }
@@ -277,6 +278,11 @@ int main(void) {
               (__bridge CFTypeRef)lastRequest[@"params"][@"flag"] == kCFBooleanFalse);
         CHECK([lastRequest[@"params"][@"value"] isEqual:@0.25]);
         puts("PASS Lua RPC preserves Boolean flags and linear gain");
+        response = SpliceKitLua_execute(@"local r = sk.rpc('test.throw'); assert(r.error.code == -32603); return r.error.message");
+        CHECK([response[@"result"] containsString:@"handler failed"]);
+        CHECK([SpliceKitLua_execute(@"sk.selected()")[@"ok"] boolValue] &&
+              [lastRequest[@"method"] isEqual:@"timeline.getSelectedClips"]);
+        puts("PASS a throwing RPC handler returns an error and sk.selected uses the selection method");
 
         NSString *longLine = [@"--" stringByPaddingToLength:100 withString:@"日本語" startingAtIndex:0];
         CHECK([SpliceKitLua_execute([longLine stringByAppendingString:@"\nlocal ="])[@"error"] length]);

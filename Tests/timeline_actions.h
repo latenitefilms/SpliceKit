@@ -70,11 +70,18 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 // selectedRangesOrItems while nothing is selected. A range is an NSValue here.
 @interface FixturePlayheadTimeline : FixtureTimeline
 @property (strong) id rangeEntry;
+@property (strong) id connectedAbove;
 @end
 @implementation FixturePlayheadTimeline
+// The first flag adds what Final Cut Pro would act on with nothing selected.
+- (NSArray *)selectedItems:(BOOL)implicit includeItemBeforePlayheadIfLast:(BOOL)last {
+    if (self.selectedItems.count || !implicit) return self.selectedItems;
+    return self.connectedAbove ? @[self.connectedAbove] : @[];
+}
 - (NSArray *)selectedRangesOrItems {
     if (self.rangeEntry) return @[self.rangeEntry];
     if (self.selectedItems.count) return self.selectedItems;
+    if (self.connectedAbove) return @[self.connectedAbove];
     double t = SpliceKit_secondsFromTime(self.playhead);
     for (FixtureAnchoredClip *c in self.clips)
         if (t >= c.left && t < c.left + c.length) return @[c];
@@ -115,6 +122,17 @@ static void checkImplicitPlayheadItem(void) {
     CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
     host.rangeEntry = nil;
     CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+
+    // A connected clip above the playhead is reported instead of the primary item.
+    host = playheadFixture();
+    host.connectedAbove = [NSObject new];
+    edit = [FixtureEdit capture];
+    CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+    host.rangeEntry = range;
+    CHECK([[edit selectedRanges] isEqual:@[range]] && ![edit selectionIsItems:@[]]);
+    host.rangeEntry = nil;
+    CHECK([SpliceKit_handleTimelineAction(@{@"action":@"selectClipAtPlayhead"})[@"verified"] boolValue]);
+    CHECK(host.selectedItems.count == 1 && host.selectedItems.firstObject == host.clips.firstObject);
 
     NSArray *mark = @[@{@"action":@"selectClipAtPlayhead"}, @{@"action":@"addMarker"}];
     host = playheadFixture();

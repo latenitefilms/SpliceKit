@@ -73,6 +73,7 @@ static NSArray *SpliceKit_copyBrowserClipsForEvent(id event);
 static NSDictionary *SpliceKit_sendPlayerAction(NSString *selectorName);
 id SpliceKit_getActiveTimelineModule(void);
 static id SpliceKit_getEditorContainer(void);
+static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers);
 static id SpliceKit_getSelectedTimelineItem(id timeline);
 static id SpliceKit_getClipEffectStack(id clip);
 static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip);
@@ -1223,6 +1224,7 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
     SpliceKit_installEffectDragSwizzlesNow();
     NSInteger limit = [params[@"limit"] integerValue] ?: 200;
     BOOL includeNested = [params[@"include_nested"] boolValue];
+    BOOL selectedOnly = [params[@"selectedOnly"] boolValue];
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -1296,10 +1298,12 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
 
             // Selected items (get set for checking)
             NSSet *selectedSet = nil;
+            NSArray *selectedItems = nil;
             SEL selItemsSel = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
             if ([timeline respondsToSelector:selItemsSel]) {
                 id selItems = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selItemsSel, NO, NO);
                 if ([selItems isKindOfClass:[NSArray class]]) {
+                    selectedItems = selItems;
                     selectedSet = [NSSet setWithArray:selItems];
                     state[@"selectedCount"] = @([(NSArray *)selItems count]);
                 }
@@ -1325,16 +1329,37 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
                     NSArray *arr = (NSArray *)items;
                     state[@"itemCount"] = @(arr.count);
                     NSMutableArray *itemList = [NSMutableArray array];
-                    NSInteger count = MIN((NSInteger)arr.count, limit);
+                    NSArray *rows = arr;
+                    NSIndexSet *picked = nil;
+                    if (selectedOnly) {
+                        // Every selected clip, however long the storyline is. Connected
+                        // clips are not in the storyline, so they follow without an index.
+                        picked = [arr indexesOfObjectsPassingTest:^BOOL(id item, NSUInteger i, BOOL *stop) {
+                            return [selectedSet containsObject:item];
+                        }];
+                        rows = [arr objectsAtIndexes:picked];
+                        NSSet *storyline = [NSSet setWithArray:rows];
+                        Class marker = NSClassFromString(@"FFAnchoredTimeMarker");
+                        rows = [rows arrayByAddingObjectsFromArray:[(selectedItems ?: @[]) filteredArrayUsingPredicate:
+                            [NSPredicate predicateWithBlock:^BOOL(id item, NSDictionary *bindings) {
+                                return ![storyline containsObject:item] && (!marker || ![item isKindOfClass:marker]);
+                            }]]];
+                    }
+                    NSInteger count = selectedOnly ? (NSInteger)rows.count : MIN((NSInteger)arr.count, limit);
+                    NSUInteger pickedIndex = picked.firstIndex;
 
                     // Check if container supports effectiveRangeOfObject: for absolute positions
                     SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
                     BOOL canGetRange = primaryObj && [primaryObj respondsToSelector:erSel];
 
                     for (NSInteger i = 0; i < count; i++) {
-                        id item = arr[i];
+                        id item = rows[i];
                         NSMutableDictionary *info = [NSMutableDictionary dictionary];
-                        info[@"index"] = @(i);
+                        if (!selectedOnly) info[@"index"] = @(i);
+                        else if (pickedIndex != NSNotFound) {
+                            info[@"index"] = @(pickedIndex);
+                            pickedIndex = [picked indexGreaterThanIndex:pickedIndex];
+                        }
                         info[@"class"] = NSStringFromClass([item class]);
 
                         if ([item respondsToSelector:@selector(displayName)]) {
@@ -1448,6 +1473,24 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
 
 NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
     return SpliceKit_timelineGetDetailedState(SpliceKit_localMixerSession(), params);
+}
+
+// Rows like getDetailedState's, for every selected clip including connected ones.
+static NSDictionary *SpliceKit_timelineGetSelectedClips(SKMixerSession *session) {
+    NSDictionary *state = SpliceKit_timelineGetDetailedState(session, @{@"selectedOnly":@YES});
+    if (!state || state[@"error"]) return state;
+    if (!state[@"selectedCount"]) return @{@"error": @"Cannot read the timeline selection"};
+    // Final Cut Pro's selection is not in timeline order. Storyline clips already
+    // are, by index. Sort the connected clips after them by start time, then lane.
+    NSArray *selected = [state[@"items"] ?: @[] sortedArrayWithOptions:NSSortStable
+        usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            if (a[@"index"] || b[@"index"])
+                return [a[@"index"] ?: @(NSIntegerMax) compare:b[@"index"] ?: @(NSIntegerMax)];
+            NSComparisonResult order = [a[@"startTime"][@"seconds"] ?: @(INFINITY) compare:
+                                        b[@"startTime"][@"seconds"] ?: @(INFINITY)];
+            return order ?: [a[@"lane"] ?: @0 compare:b[@"lane"] ?: @0];
+        }];
+    return @{@"selectedCount":@(selected.count), @"items":selected};
 }
 
 #pragma mark - Spine Manipulation (spine.*)
@@ -2832,6 +2875,44 @@ static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
     return result;
 }
 
+static NSWindow *SpliceKit_openDialog(void) {
+    if (NSApp.modalWindow) return NSApp.modalWindow;
+    for (NSWindow *window in NSApp.windows) if (window.attachedSheet) return window.attachedSheet;
+    return nil;
+}
+
+// Some actions run a modal loop and return only when their dialog closes. Fired
+// inside an RPC, they hold it until the 20s timeout and look like a failure.
+// Start the action on its own run loop turn, then wait briefly for the dialog so
+// the next dialog.* call finds it. RPC blocks still run inside the modal loop.
+static NSDictionary *SpliceKit_runDialogAction(NSDictionary *(^fire)(void)) {
+    // A caller on the main thread is the app itself, where blocking is normal.
+    if (NSThread.isMainThread) return fire();
+    __block NSWindow *previous = nil;
+    __block NSDictionary *outcome = nil;
+    SpliceKit_executeOnMainThread(^{ previous = SpliceKit_openDialog(); });
+    NSObject *lock = [NSObject new];
+    // A main queue block would stop that queue for as long as the dialog is open.
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        NSDictionary *done = nil;
+        @try { done = fire(); }
+        @catch (NSException *e) { done = @{@"error":[NSString stringWithFormat:@"Exception: %@", e.reason]}; }
+        @synchronized (lock) { outcome = done ?: @{@"error":@"Action returned no result"}; }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    for (int i = 0; i < 30; i++) {
+        usleep(100000);
+        __block NSString *title = nil;
+        SpliceKit_executeOnMainThread(^{
+            NSWindow *window = SpliceKit_openDialog();
+            if (window && window != previous) title = window.title ?: @"";
+        });
+        if (title) return @{@"status":@"ok", @"dialog":@"open", @"dialogTitle":title};
+        @synchronized (lock) { if (outcome) return outcome; }
+    }
+    return @{@"error":@"No dialog appeared within 3s. The action may still be running. Check dialog.detect before retrying"};
+}
+
 // Range responders take one sender argument and return nothing in Final Cut
 // Pro 12.4 and 13. Send them to the active timeline module or report failure.
 static NSDictionary *SpliceKit_sendRangeAction(NSString *selectorName) {
@@ -3050,7 +3131,7 @@ static NSDictionary *SpliceKit_timelineActions(void) {
         // Paste variants
         @"pasteAsConnected": @"pasteAnchored:",
         @"pasteEffects":     @"pasteEffects:",
-        @"pasteAttributes":  @"pasteAttributes:",
+        @"pasteAttributes":  @"pasteSomeAttributes:", // Edit > Paste Attributes…
         @"removeAttributes": @"removeAttributes:",
         @"copyAttributes":   @"copyAttributes:",
 
@@ -3629,78 +3710,32 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     }
 
     // addTodoMarker: doesn't exist as an IBAction on FFAnchoredTimelineModule or in the
-    // responder chain. Use the direct sequence method that batch markers also uses.
+    // responder chain. Add it at the playhead through the shared marker path.
     if ([action isEqualToString:@"addTodoMarker"]) {
-        __block NSDictionary *todoResult = nil;
+        __block NSDictionary *receipt = nil;
         SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) { todoResult = @{@"error": @"No active timeline module. Is a project open?"}; return; }
-
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) { todoResult = @{@"error": @"No sequence in timeline"}; return; }
-
-                // Get playhead time for marker position
-                SpliceKit_CMTime playheadTime = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
-                SpliceKit_CMTime frameDur = {100, 2400, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                    if (fd.timescale > 0) frameDur = fd;
-                }
-
-                // Find the clip at the playhead
-                id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                    ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-                id targetClip = primaryObj; // fallback to primary object
-                if (primaryObj && [primaryObj respondsToSelector:@selector(containedItems)]) {
-                    id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                    if ([items isKindOfClass:[NSArray class]]) {
-                        SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                        if ([primaryObj respondsToSelector:erSel]) {
-                            for (id item in (NSArray *)items) {
-                                @try {
-                                    SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                        primaryObj, erSel, item);
-                                    double clipStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                                    double clipDur = (range.duration.timescale > 0) ? (double)range.duration.value / range.duration.timescale : 0;
-                                    double ph = (playheadTime.timescale > 0) ? (double)playheadTime.value / playheadTime.timescale : 0;
-                                    if (ph >= clipStart - 0.01 && ph < clipStart + clipDur + 0.01) {
-                                        targetClip = item;
-                                        break;
-                                    }
-                                } @catch (NSException *e) {}
-                            }
-                        }
-                    }
-                }
-
-                SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-                if (![sequence respondsToSelector:addSel]) {
-                    todoResult = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
-                    return;
-                }
-
-                SpliceKit_CMTimeRange range = {playheadTime, frameDur};
-                NSError *err = nil;
-                typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-                BOOL ok = ((AddMarkerFn)objc_msgSend)(sequence, addSel, targetClip, YES, NO, range, &err);
-                if (ok) {
-                    todoResult = @{@"action": @"addTodoMarker", @"status": @"ok"};
-                } else {
-                    todoResult = @{@"error": err ? [err localizedDescription] : @"Failed to add todo marker"};
-                }
-            } @catch (NSException *e) {
-                todoResult = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-            }
+            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+            double now = CMTimeGetSeconds(SKEditTime(edit.timeline, @"playheadTime"));
+            receipt = edit && isfinite(now) ?
+                SpliceKit_addMarkers(edit, @[@{@"time":@(now - edit.origin), @"kind":@"todo"}]) :
+                @{@"lastError":@"Cannot verify the playhead. Is a project open?"};
         });
-        return todoResult ?: @{@"error": @"Failed to add todo marker"};
+        if ([receipt[@"status"] isEqual:@"ok"]) return @{@"action":@"addTodoMarker", @"status":@"ok"};
+        return @{@"error":receipt[@"lastError"] ?: @"Failed to add todo marker"};
     }
 
     // Mark In, Mark Out and Clear Selection also exist on the browser, so they
     // go only to the active timeline module and never to another responder.
     if ([@[@"setSelectionStart:", @"setSelectionEnd:", @"clearSelection:"] containsObject:selector])
         return SpliceKit_sendRangeAction(selector);
+
+    if ([@[@"pasteSomeAttributes:", @"removeAttributes:"] containsObject:selector]) {
+        NSMutableDictionary *receipt = [SpliceKit_runDialogAction(^{
+            return SpliceKit_sendTimelineAction(selector);
+        }) mutableCopy];
+        if (!receipt[@"error"]) receipt[@"action"] = selector;
+        return receipt ?: @{@"error":@"Action returned no result"};
+    }
 
     // First try on the timeline module directly (fastest, most specific)
     NSDictionary *result = SpliceKit_sendTimelineAction(selector);
@@ -3766,6 +3801,21 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             // === Marker Operations ===
             // Markers are owned by the sequence, not the timeline module. The action
             // methods live on FFAnchoredSequence and take the marker object directly.
+            // Given a clip, they throw inside an open edit, and the next Undo crashes.
+            id (^getMarker)(void) = ^id {
+                id marker = nil;
+                if (params[@"marker"]) {
+                    marker = SpliceKit_resolveHandle(params[@"marker"]);
+                } else {
+                    id selected = getSelectedItems();
+                    if ([selected respondsToSelector:@selector(firstObject)])
+                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
+                }
+                Class markerClass = objc_getClass("FFAnchoredTimeMarker");
+                if (markerClass && [marker isKindOfClass:markerClass]) return marker;
+                result = @{@"error": @"No marker found. Select a marker or pass marker handle."};
+                return nil;
+            };
 
             if ([action isEqualToString:@"changeMarkerType"]) {
                 // Change marker type: "chapter", "todo", "note"
@@ -3778,9 +3828,10 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
                 } else {
                     sel = NSSelectorFromString(@"actionChangeMarkerTypeToNote:error:");
                 }
-                id selectedItems = getSelectedItems();
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
-                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
+                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(sequence, sel, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"type": type, @"status": @"ok"};
                 return;
@@ -3789,20 +3840,12 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             if ([action isEqualToString:@"changeMarkerName"]) {
                 // Rename a marker: requires marker handle and new name
                 NSString *name = params[@"name"];
-                NSString *markerHandle = params[@"marker"];
                 if (!name) { result = @{@"error": @"name parameter required"}; return; }
-                id marker = markerHandle ? SpliceKit_resolveHandle(markerHandle) : nil;
-                if (!marker) {
-                    // Try to use selected marker
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
-                    }
-                }
-                if (!marker) { result = @{@"error": @"No marker found. Select a marker or pass marker handle."}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(timeline, sel, name, marker, &error);
+                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(sequence, sel, name, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"name": name, @"status": @"ok"};
                 return;
@@ -3810,29 +3853,24 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
 
             if ([action isEqualToString:@"markMarkerCompleted"]) {
                 // Mark a todo marker as completed
-                id marker = params[@"marker"] ? SpliceKit_resolveHandle(params[@"marker"]) : nil;
-                if (!marker) {
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
-                    }
-                }
-                if (!marker) { result = @{@"error": @"No marker found"}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionMarkMarkerAsCompleted:marker:error:");
                 BOOL completed = [params[@"completed"] boolValue];
-                ((void (*)(id, SEL, BOOL, id, NSError **))objc_msgSend)(timeline, sel, completed, marker, &error);
+                ((void (*)(id, SEL, BOOL, id, NSError **))objc_msgSend)(sequence, sel, completed, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"status": @"ok"};
                 return;
             }
 
             if ([action isEqualToString:@"removeMarker"]) {
-                id marker = params[@"marker"] ? SpliceKit_resolveHandle(params[@"marker"]) : nil;
-                if (!marker) { result = @{@"error": @"marker handle required"}; return; }
+                if (!params[@"marker"]) { result = @{@"error": @"marker handle required"}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionRemoveMarker:error:");
-                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, marker, &error);
+                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(sequence, sel, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"status": @"ok"};
                 return;
@@ -5246,34 +5284,66 @@ static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline) {
     return t;
 }
 
-static NSArray *SpliceKit_markerList(id sequence, SpliceKit_CMTimeRange range) {
-    SEL list = NSSelectorFromString(@"markersInTimeRange:");
-    if (![sequence respondsToSelector:list]) return nil;
-    id values = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(sequence, list, range);
+// Final Cut Pro keeps markers on the clip they belong to, as an unordered set.
+static NSArray *SpliceKit_clipMarkers(id clip) {
+    SEL list = NSSelectorFromString(@"markerAnchoredItems");
+    if (![clip respondsToSelector:list]) return nil;
+    id values = ((id (*)(id, SEL))objc_msgSend)(clip, list);
+    if (!values) return @[];
     if ([values isKindOfClass:NSSet.class]) return [values allObjects];
     return [values isKindOfClass:NSArray.class] ? [values copy] : nil;
 }
 
-static id SpliceKit_uniqueNewMarker(NSArray *before, NSArray *after, id clip) {
+static id SpliceKit_uniqueNewMarker(NSArray *before, id clip) {
+    NSArray *after = SpliceKit_clipMarkers(clip);
     if (!before || after.count != before.count + 1) return nil;
     for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return nil;
-    id added = nil;
-    for (id marker in after) {
-        if ([before indexOfObjectIdenticalTo:marker] != NSNotFound) continue;
-        if (added) return nil;
-        added = marker;
-    }
-    id owner = SKEditObject(added, @"anchoredObject") ?: SKEditObject(added, @"parentObject");
-    if (owner) return owner == clip ? added : nil;
-    NSArray *markers = SKEditObject(clip, @"markers");
-    if ([markers isKindOfClass:NSSet.class]) markers = [(NSSet *)markers allObjects];
-    return [markers isKindOfClass:NSArray.class] && [markers indexOfObjectIdenticalTo:added] != NSNotFound ? added : nil;
+    for (id marker in after) if ([before indexOfObjectIdenticalTo:marker] == NSNotFound) return marker;
+    return nil;
 }
 
+static BOOL SpliceKit_sameMarkers(NSArray *before, id clip) {
+    NSArray *after = SpliceKit_clipMarkers(clip);
+    if (!before || after.count != before.count) return NO;
+    for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return NO;
+    return YES;
+}
+
+static BOOL SpliceKit_convertsRanges(id item, SEL convert);
+
+// Where a marker sits in primary storyline time, or NAN if that is unavailable.
+static double SpliceKit_markerTimelineTime(id marker, id primary) {
+    SEL placed = NSSelectorFromString(@"clippedRangeInContainerSpace:");
+    if (!primary || ![marker respondsToSelector:placed] ||
+        [marker methodSignatureForSelector:placed].methodReturnLength != sizeof(CMTimeRange)) return NAN;
+    CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(marker, placed, primary);
+    return CMTIME_IS_NUMERIC(range.start) ? CMTimeGetSeconds(range.start) : NAN;
+}
+
+// Adding and naming are separate Final Cut Pro actions. Group them so one Undo
+// removes the marker. Returns an error if Final Cut Pro refuses the group, even
+// when it gives no reason.
+static NSError *SpliceKit_performMarkerAction(id sequence, dispatch_block_t body) {
+    SEL perform = NSSelectorFromString(@"performActionWithName:error:usingBlock:");
+    if (![sequence respondsToSelector:perform]) { body(); return nil; }
+    // An exception must not unwind through Final Cut Pro's open action.
+    __block NSException *thrown = nil;
+    NSError *error = nil;
+    BOOL accepted = ((BOOL (*)(id, SEL, id, NSError **, id))objc_msgSend)(sequence, perform, @"Add Marker", &error, ^(id context) {
+        @try { body(); } @catch (NSException *e) { thrown = e; }
+    });
+    if (thrown) @throw thrown;
+    if (accepted || error) return error;
+    return [NSError errorWithDomain:@"SpliceKit" code:1
+                           userInfo:@{NSLocalizedDescriptionKey:@"Final Cut Pro did not confirm the marker"}];
+}
+
+// Marker times are relative to the project start. Final Cut Pro wants the range
+// in the clip's own time, which starts at its media timecode, not the timeline's.
 static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers) {
     SEL add = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
     SEL rename = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-    NSUInteger applied = 0;
+    __block NSUInteger applied = 0;
     NSMutableArray *results = [NSMutableArray array];
     for (NSDictionary *m in markers) {
         NSString *name = m[@"name"], *kind = m[@"kind"];
@@ -5286,40 +5356,67 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
             if (isfinite(aligned)) entry[@"timelineTime"] = @(aligned);
             NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
             id target = row[@"item"];
-            if (!edit || !target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
+            if (!target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
                 ![edit.sequence respondsToSelector:add] || ![edit matches]) {
                 entry[@"error"] = @"Cannot confirm clip at marker time on the original timeline";
                 break;
             }
-            SpliceKit_CMTimeRange range = {{(int64_t)ticks, edit.frame.timescale, 1, 0},
-                {edit.frame.value, edit.frame.timescale, 1, 0}};
-            NSArray *before = name.length ? SpliceKit_markerList(edit.sequence, range) : nil;
-            NSError *err = nil;
-            typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-            if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
-                    [kind isEqual:@"chapter"], range, &err) || err) {
-                entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+            CMTime at = CMTimeMake((int64_t)ticks, edit.frame.timescale);
+            SEL convert = NSSelectorFromString(@"containerToLocalTimeRange:container:");
+            CMTimeRange local = SpliceKit_convertsRanges(target, convert) ?
+                ((CMTimeRange (*)(id, SEL, CMTimeRange, id))STRET_MSG)(target, convert, CMTimeRangeMake(at, edit.frame),
+                                                                      edit.primary) : kCMTimeRangeInvalid;
+            if (!CMTIME_IS_NUMERIC(local.start) || !CMTIME_IS_NUMERIC(local.duration)) {
+                entry[@"error"] = @"Cannot convert the marker time to the clip's own time";
                 break;
             }
-            ++applied;
-            entry[@"success"] = @YES;
-            if (![edit matches]) {
-                entry[@"warning"] = @"Timeline changed after marker addition";
-                break;
-            }
-            if (!name.length) continue;
-            id added = SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target);
-            if (added && [edit.timeline respondsToSelector:rename] && [edit matches] &&
-                added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) {
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.timeline, rename, name, added, &err);
-                if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
-                    added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) continue;
-            }
-            entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+            NSArray *before = SpliceKit_clipMarkers(target);
+            NSError *failure = SpliceKit_performMarkerAction(edit.sequence, ^{
+                NSError *err = nil;
+                typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
+                if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
+                        [kind isEqual:@"chapter"], local, &err) || err) {
+                    entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+                    return;
+                }
+                ++applied;
+                entry[@"success"] = @YES;
+                if (![edit matches]) {
+                    entry[@"warning"] = @"Timeline changed after marker addition";
+                    return;
+                }
+                id added = SpliceKit_uniqueNewMarker(before, target);
+                double landed = SpliceKit_markerTimelineTime(added, edit.primary);
+                if (!added || !isfinite(landed)) {
+                    entry[@"warning"] = @"Marker added, position could not be confirmed";
+                    return;
+                }
+                if (fabs(landed - CMTimeGetSeconds(at)) > CMTimeGetSeconds(edit.frame) / 2) {
+                    entry[@"warning"] = [NSString stringWithFormat:@"Marker landed at %.3fs instead of %.3fs",
+                                         landed, CMTimeGetSeconds(at)];
+                    return;
+                }
+                if (!name.length) return;
+                // Markers are renamed by the sequence, not the timeline module.
+                if ([edit.sequence respondsToSelector:rename]) {
+                    ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.sequence, rename, name, added, &err);
+                    if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
+                        added == SpliceKit_uniqueNewMarker(before, target)) return;
+                }
+                entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+            });
+            if (failure && [entry[@"success"] boolValue] && SpliceKit_sameMarkers(before, target)) {
+                // Final Cut Pro took the marker back out when it refused the group.
+                --applied;
+                entry[@"success"] = @NO;
+                entry[@"warning"] = nil;
+                entry[@"error"] = failure.localizedDescription ?: @"Final Cut Pro did not add the marker";
+            } else if (failure && !entry[@"error"] && !entry[@"warning"])
+                entry[@"warning"] = failure.localizedDescription ?: @"Final Cut Pro did not confirm the marker";
         } @catch (NSException *e) {
             entry[[entry[@"success"] boolValue] ? @"warning" : @"error"] = e.reason ?: @"Unconfirmed marker operation";
         }
-        break;
+        if (entry[@"error"] || entry[@"warning"]) break;
     }
     NSMutableDictionary *result = [SKBatchSummary(results, markers.count, @"ok") mutableCopy];
     [result addEntriesFromDictionary:@{@"count":@(markers.count), @"applied":@(applied), @"markers":results}];
@@ -13305,6 +13402,8 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
     BOOL dryRun = [params[@"dry_run"] boolValue];
 
     __block NSDictionary *result = nil;
+    __block NSMenuItem *dialogItem = nil;
+    BOOL mayWait = !dryRun && !NSThread.isMainThread;
     SpliceKit_executeOnMainThread(^{
         @try {
             id app = ((id (*)(id, SEL))objc_msgSend)(
@@ -13347,11 +13446,27 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
                 return;
             }
 
+            // An ellipsis means the item opens a dialog.
+            NSString *title = targetItem.title ?: @"";
+            if (mayWait && SKMenuTitle(title).length < title.length) {
+                dialogItem = targetItem;
+                return;
+            }
             result = SpliceKit_performMenuItem(app, targetItem, dryRun);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
+    if (dialogItem) {
+        NSMutableDictionary *receipt = [SpliceKit_runDialogAction(^{
+            return SpliceKit_performMenuItem(NSApp, dialogItem, NO);
+        }) mutableCopy];
+        if (!receipt[@"error"]) {
+            receipt[@"menuItem"] = dialogItem.title ?: @"";
+            receipt[@"action"] = NSStringFromSelector(dialogItem.action) ?: @"";
+        }
+        return receipt;
+    }
     return result ?: @{@"error": @"Menu execute failed"};
 }
 
@@ -20714,6 +20829,21 @@ static NSArray *SpliceKit_safeSubviews(NSView *view) {
     }
 }
 
+// Paste Attributes and Remove Attributes use plain switch buttons. Their class
+// is not a checkbox class, and only parent rows allow a mixed state, and only
+// while mixed. NSButtonCell has no public getter for the type setButtonType: set.
+static BOOL SpliceKit_isCheckbox(NSButton *button) {
+    if ([button isKindOfClass:NSPopUpButton.class]) return NO;
+    if ([button.className containsString:@"Checkbox"] || button.allowsMixedState) return YES;
+    SEL type = NSSelectorFromString(@"_buttonType");
+    return [button.cell respondsToSelector:type] &&
+           ((NSUInteger (*)(id, SEL))objc_msgSend)(button.cell, type) == NSButtonTypeSwitch;
+}
+
+static NSString *SpliceKit_checkboxState(NSButton *button) {
+    return button.state == NSControlStateValueOn ? @"on" : button.state == NSControlStateValueMixed ? @"mixed" : @"off";
+}
+
 // Return the actual controls in the same traversal as their descriptions.
 // dialog.click and dialog.popup must use the indices reported by dialog.detect.
 static void SpliceKit_collectUIElements(NSView *view, NSMutableArray *buttons,
@@ -20734,11 +20864,11 @@ static void SpliceKit_collectUIElements(NSView *view, NSMutableArray *buttons,
             NSButton *btn = (NSButton *)subview;
             NSString *title = [btn title] ?: @"";
             NSInteger bezelStyle = [btn bezelStyle];
-            BOOL isCheckbox = ([[btn className] containsString:@"Checkbox"] || [btn allowsMixedState]);
-            if (isCheckbox) {
+            if (SpliceKit_isCheckbox(btn)) {
                 [checkboxes addObject:@{
                     @"title": title,
                     @"checked": @([btn state] == NSControlStateValueOn),
+                    @"state": SpliceKit_checkboxState(btn),
                     @"enabled": @([btn isEnabled]),
                     @"tag": @([btn tag])
                 }];
@@ -21141,6 +21271,40 @@ static NSDictionary *SpliceKit_handleDialogFill(NSDictionary *params) {
     return result ?: @{@"error": @"Dialog fill failed"};
 }
 
+static void SpliceKit_collectCheckboxes(NSView *view, NSMutableArray<NSButton *> *boxes, int depth) {
+    if (!view || depth > 15) return; // Same limit as dialog.detect.
+    for (NSView *subview in SpliceKit_safeSubviews(view)) {
+        if ([subview isKindOfClass:NSButton.class] && SpliceKit_isCheckbox((NSButton *)subview))
+            [boxes addObject:(NSButton *)subview];
+        SpliceKit_collectCheckboxes(subview, boxes, depth + 1);
+    }
+}
+
+// Click instead of setting the state, so the dialog's own action runs. An exact
+// title wins: "Transform" must not match "360° Transform".
+static NSDictionary *SpliceKit_setCheckbox(NSView *root, NSString *title, NSNumber *checked) {
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
+    SpliceKit_collectCheckboxes(root, boxes, 0);
+    NSButton *box = nil;
+    for (NSButton *candidate in boxes) {
+        if ([candidate.title caseInsensitiveCompare:title] == NSOrderedSame) { box = candidate; break; }
+        if (!box && [candidate.title localizedCaseInsensitiveContainsString:title]) box = candidate;
+    }
+    if (!box) return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' not found", title]};
+    if (!box.enabled) return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' is disabled", box.title]};
+    if (checked) {
+        NSControlStateValue want = checked.boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+        // A mixed box can pass through two other states first.
+        for (int i = 0; i < 3 && box.state != want; i++) [box performClick:nil];
+        if (box.state != want)
+            return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' did not change", box.title]};
+    } else {
+        [box performClick:nil];
+    }
+    return @{@"status": @"ok", @"checkbox": box.title, @"checked": @(box.state == NSControlStateValueOn),
+             @"state": SpliceKit_checkboxState(box)};
+}
+
 static NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
     NSString *checkboxTitle = params[@"checkbox"];
     NSNumber *checked = params[@"checked"]; // YES/NO
@@ -21158,41 +21322,7 @@ static NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
             }
             if (!dialogWindow) { result = @{@"error": @"No dialog found"}; return; }
 
-            __block NSButton *targetCB = nil;
-            __block void (^findCB)(NSView *);
-            __weak void (^weakCB)(NSView *);
-            weakCB = findCB = ^(NSView *view) {
-                if (!view) return;
-                NSArray *subs = SpliceKit_safeSubviews(view);
-                if (!subs) return;
-                for (NSView *subview in subs) {
-                    if (!subview) continue;
-                    if ([subview isKindOfClass:[NSButton class]]) {
-                        NSButton *btn = (NSButton *)subview;
-                        if (([[btn className] containsString:@"Checkbox"] || [btn allowsMixedState]) &&
-                            [[btn title] localizedCaseInsensitiveContainsString:checkboxTitle]) {
-                            targetCB = btn;
-                            return;
-                        }
-                    }
-                    if (!targetCB) weakCB(subview);
-                }
-            };
-            findCB([dialogWindow contentView]);
-
-            if (!targetCB) {
-                result = @{@"error": [NSString stringWithFormat:@"Checkbox '%@' not found", checkboxTitle]};
-                return;
-            }
-
-            if (checked) {
-                [targetCB setState:[checked boolValue] ? NSControlStateValueOn : NSControlStateValueOff];
-            } else {
-                // Toggle
-                [targetCB performClick:nil];
-            }
-            result = @{@"status": @"ok", @"checkbox": [targetCB title],
-                      @"checked": @([targetCB state] == NSControlStateValueOn)};
+            result = SpliceKit_setCheckbox(dialogWindow.contentView, checkboxTitle, checked);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
@@ -28277,6 +28407,8 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
         result = SpliceKit_handleTimelineGetState(params);
     } else if ([method isEqualToString:@"timeline.getDetailedState"]) {
         result = SpliceKit_timelineGetDetailedState(session, params);
+    } else if ([method isEqualToString:@"timeline.getSelectedClips"]) {
+        result = SpliceKit_timelineGetSelectedClips(session);
     } else if ([method isEqualToString:@"timeline.setRange"]) {
         result = SpliceKit_handleSetRange(params);
     } else if ([method isEqualToString:@"timeline.addMarkers"]) {

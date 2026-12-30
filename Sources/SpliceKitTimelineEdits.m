@@ -489,8 +489,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return SKEditClose(time, CMTimeGetSeconds(tick)) && [self active] && SKEditSeek(_timeline, _sequence, tick, NULL);
 }
 
-// With nothing selected, Final Cut Pro 12.4 and 13 report the primary item
-// under the playhead in selectedRangesOrItems. Drop only that implicit item.
+// With nothing selected, Final Cut Pro 12.4 and 13 report the item it would act
+// on in selectedRangesOrItems: the primary item under the playhead, or a clip
+// connected above or below it. Drop only that implicit item.
 // A range, any other object or a second entry is returned unchanged.
 - (NSArray *)selectedRanges {
     if (![_timeline respondsToSelector:@selector(selectedRangesOrItems)]) return nil;
@@ -505,6 +506,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (CMTimeCompare(playhead, range.start) >= 0 && CMTimeCompare(playhead, CMTimeRangeGetEnd(range)) <= 0)
             return @[];
     }
+    SEL offered = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
+    if ([_timeline respondsToSelector:offered] &&
+        SKEditSameItems(all, SKEditArray(((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(_timeline, offered, YES, NO))))
+        return @[];
     return all;
 }
 
@@ -540,6 +545,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (![self at:time selected:@[]]) return @"Selection or playhead changed";
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
         confirmed = [self at:time selected:@[row[@"item"]]];
+        // Final Cut Pro prefers the clip under the mouse pointer or skimmer to the
+        // one at the playhead. Replace such a selection with the requested clip.
+        if (!confirmed && SKEditSelection(_timeline).count && [self matches] && [self setItems:@[row[@"item"]]])
+            confirmed = [self at:time selected:@[row[@"item"]]];
         return confirmed ? nil : @"Clip selection was not confirmed";
     } @finally {
         if (!confirmed) [self restoreItems:previous affected:nil];

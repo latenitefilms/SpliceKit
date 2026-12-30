@@ -454,7 +454,7 @@ static int sk_position(lua_State *L) {
 
 static int sk_selected(lua_State *L) {
     NSDictionary *request = @{
-        @"method": @"selection.getSelectedClips",
+        @"method": @"timeline.getSelectedClips",
         @"params": @{}
     };
     NSDictionary *result = SpliceKitLua_callHandler(^{
@@ -572,7 +572,16 @@ static int sk_rpc(lua_State *L) {
     // Forcing everything through the main thread here caused soft deadlocks:
     // polling loops (e.g. transcript.getState) would starve the main thread
     // runloop, preventing async operations (transcription) from progressing.
-    NSDictionary *response = SpliceKit_handleRequest(request);
+    // Nothing above this queue catches an Objective-C exception, so one from a
+    // handler would abort Final Cut Pro. Give the script an error instead.
+    NSDictionary *response = nil;
+    @try {
+        response = SpliceKit_handleRequest(request);
+    } @catch (NSException *e) {
+        SpliceKit_log(@"[Lua] sk.rpc(%@) threw %@: %@", method, e.name, e.reason);
+        response = @{@"error": @{@"code": @(-32603), @"message":
+            [NSString stringWithFormat:@"%@: %@", e.name, e.reason ?: @""]}};
+    }
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
     return 1;

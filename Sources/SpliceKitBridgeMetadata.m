@@ -61,6 +61,7 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"timeline.directAction": meta(@"state_dependent", @"Call action* selector directly on timeline module."),
             @"timeline.getState": meta(@"safe", @"Read basic timeline state (name, duration)."),
             @"timeline.getDetailedState": meta(@"safe", @"Snapshot clips, handles, selection."),
+            @"timeline.getSelectedClips": meta(@"safe", @"All selected clips, including connected clips."),
             @"timeline.setRange": meta(@"state_dependent", @"Set in/out range selection."),
             @"timeline.addMarkers": meta(@"destructive", @"Batch-add markers at times."),
             @"timeline.captureBladeTarget": meta(@"safe", @"Capture a one-use project and layout revision before beat detection."),

@@ -282,10 +282,6 @@ static BOOL (^xmlWriter)(NSURL *);
     self.lastRange = range;
     return YES;
 }
-- (NSArray *)markersInTimeRange:(SpliceKit_CMTimeRange)range { return self.markers; }
-- (void)actionChangeMarkerDisplayName:(NSString *)name marker:(id)marker error:(NSError **)error {
-    self.renamed = marker;
-}
 @end
 
 static TestTimeline *timeline;
@@ -294,8 +290,10 @@ void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
 static BOOL timeoutMain;
 static dispatch_block_t deferredMain;
+static BOOL useMainQueue; // Hop threads as the app does, instead of running in place.
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
     if (timeoutMain) deferredMain = block;
+    else if (useMainQueue && !NSThread.isMainThread) dispatch_sync(dispatch_get_main_queue(), block);
     else block();
 }
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
@@ -814,6 +812,44 @@ static void checkMenuDispatch(void) {
     puts("PASS menu validation, dry run and actual dispatch result");
 }
 
+static NSButton *dialogSwitch(NSString *title, NSView *parent) {
+    NSButton *button = [NSButton new];
+    [button setButtonType:NSButtonTypeSwitch];
+    button.title = title;
+    [parent addSubview:button];
+    return button;
+}
+
+// Nested plain switches, as in Paste Attributes.
+static void checkDialogCheckboxes(void) {
+    NSView *root = [NSView new], *group = [NSView new], *row = [NSView new];
+    [root addSubview:group];
+    [group addSubview:row];
+    NSButton *spherical = dialogSwitch(@"360° Transform", row), *transform = dialogSwitch(@"Transform", row);
+    NSButton *parent = dialogSwitch(@"Video Attributes", group), *off = dialogSwitch(@"Crop", row);
+    parent.allowsMixedState = YES;
+    parent.state = NSControlStateValueMixed;
+    off.enabled = NO;
+    NSButton *paste = [NSButton buttonWithTitle:@"Paste" target:nil action:nil];
+    [root addSubview:paste];
+    NSMutableArray *buttons = [NSMutableArray array], *boxes = [NSMutableArray array];
+    SpliceKit_collectUIElements(root, buttons, nil, nil, boxes, nil, nil, nil, 0);
+    CHECK([[buttons valueForKey:@"title"] isEqual:@[@"Paste"]] && boxes.count == 4);
+    CHECK([[boxes valueForKey:@"state"] containsObject:@"mixed"]);
+    CHECK([SpliceKit_setCheckbox(root, @"transform", @YES)[@"status"] isEqual:@"ok"]);
+    CHECK(transform.state == NSControlStateValueOn && spherical.state == NSControlStateValueOff);
+    CHECK([SpliceKit_setCheckbox(root, @"Transform", @YES)[@"checked"] isEqual:@YES] && transform.state);
+    CHECK([SpliceKit_setCheckbox(root, @"Transform", nil)[@"state"] isEqual:@"off"] && !transform.state);
+    CHECK([SpliceKit_setCheckbox(root, @"360", @YES)[@"status"] isEqual:@"ok"] && spherical.state);
+    for (NSNumber *want in @[@NO, @YES]) {
+        parent.state = NSControlStateValueMixed;
+        CHECK([SpliceKit_setCheckbox(root, @"Video Attributes", want)[@"checked"] isEqual:want]);
+    }
+    CHECK(SpliceKit_setCheckbox(root, @"Crop", @YES)[@"error"] && !off.state);
+    CHECK(SpliceKit_setCheckbox(root, @"Missing", @YES)[@"error"] && SpliceKit_setCheckbox(root, @"Paste", @YES)[@"error"]);
+    puts("PASS nested, mixed and disabled dialog checkboxes, with exact titles first");
+}
+
 static NSArray *clientReplies(NSString *input, BOOL finishWriting) {
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -1086,6 +1122,7 @@ int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
+        checkDialogCheckboxes();
         timelineMedia = [[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
             NSUUID.UUID.UUIDString]] URLByResolvingSymlinksInPath];
         CHECK([@"fixture" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
